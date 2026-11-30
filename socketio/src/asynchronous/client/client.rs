@@ -206,6 +206,9 @@ impl Client {
                     let mut backoff = ExponentialBackoffBuilder::new()
                         .with_initial_interval(Duration::from_millis(reconnect_delay_min))
                         .with_max_interval(Duration::from_millis(reconnect_delay_max))
+                        // keep retrying with the max delay instead of giving up
+                        // (and retrying without delay) after 15 minutes
+                        .with_max_elapsed_time(None)
                         .build();
 
                     loop {
