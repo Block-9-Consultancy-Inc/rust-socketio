@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 
@@ -18,21 +21,33 @@ pub struct Client {
     builder: Arc<Mutex<ClientBuilder>>,
     client: Arc<RwLock<RawClient>>,
     backoff: ExponentialBackoff,
+    // Set once `disconnect` is called by the user, so the poll thread stops
+    // instead of reconnecting.
+    manually_disconnected: Arc<AtomicBool>,
+}
+
+/// Builds the reconnect backoff. `max_elapsed_time` is disabled, otherwise
+/// `next_backoff` returns `None` once 15 minutes have passed since the backoff
+/// was created (or last reset), and reconnect attempts would no longer wait.
+fn reconnect_backoff(delay_min: u64, delay_max: u64) -> ExponentialBackoff {
+    ExponentialBackoffBuilder::new()
+        .with_initial_interval(Duration::from_millis(delay_min))
+        .with_max_interval(Duration::from_millis(delay_max))
+        .with_max_elapsed_time(None)
+        .build()
 }
 
 impl Client {
     pub(crate) fn new(builder: ClientBuilder) -> Result<Self> {
         let builder_clone = builder.clone();
         let client = builder_clone.connect_raw()?;
-        let backoff = ExponentialBackoffBuilder::new()
-            .with_initial_interval(Duration::from_millis(builder.reconnect_delay_min))
-            .with_max_interval(Duration::from_millis(builder.reconnect_delay_max))
-            .build();
+        let backoff = reconnect_backoff(builder.reconnect_delay_min, builder.reconnect_delay_max);
 
         let s = Self {
             builder: Arc::new(Mutex::new(builder)),
             client: Arc::new(RwLock::new(client)),
             backoff,
+            manually_disconnected: Arc::new(AtomicBool::new(false)),
         };
         s.poll_callback();
 
@@ -161,37 +176,63 @@ impl Client {
     ///
     /// ```
     pub fn disconnect(&self) -> Result<()> {
+        self.manually_disconnected.store(true, Ordering::Release);
+        self.disconnect_transport()
+    }
+
+    fn disconnect_transport(&self) -> Result<()> {
         let client = self.client.read()?;
         client.disconnect()
     }
 
+    /// Tries to reconnect, waiting with an exponential backoff between attempts.
+    /// Returns an error when `max_reconnect_attempts` is exhausted.
     fn reconnect(&mut self) -> Result<()> {
         let mut reconnect_attempts = 0;
-        let (reconnect, max_reconnect_attempts) = {
+        let (reconnect, max_reconnect_attempts, reconnect_delay_max) = {
             let builder = self.builder.lock()?;
-            (builder.reconnect, builder.max_reconnect_attempts)
+            (
+                builder.reconnect,
+                builder.max_reconnect_attempts,
+                builder.reconnect_delay_max,
+            )
         };
 
-        if reconnect {
-            loop {
-                if let Some(max_reconnect_attempts) = max_reconnect_attempts {
-                    reconnect_attempts += 1;
-                    if reconnect_attempts > max_reconnect_attempts {
-                        break;
-                    }
-                }
-
-                if let Some(backoff) = self.backoff.next_backoff() {
-                    std::thread::sleep(backoff);
-                }
-
-                if self.do_reconnect().is_ok() {
-                    break;
-                }
-            }
+        if !reconnect {
+            return Ok(());
         }
 
-        Ok(())
+        // every outage starts again from the minimum delay
+        self.backoff.reset();
+        let mut last_error = Error::StoppedEngineIoSocket;
+
+        loop {
+            if self.manually_disconnected.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            if let Some(max_reconnect_attempts) = max_reconnect_attempts {
+                reconnect_attempts += 1;
+                if reconnect_attempts > max_reconnect_attempts {
+                    return Err(last_error);
+                }
+            }
+
+            // never retry without waiting, even if the backoff gives up
+            let delay = self
+                .backoff
+                .next_backoff()
+                .unwrap_or(Duration::from_millis(reconnect_delay_max));
+            std::thread::sleep(delay);
+
+            match self.do_reconnect() {
+                Ok(()) => {
+                    self.backoff.reset();
+                    return Ok(());
+                }
+                Err(err) => last_error = err,
+            }
+        }
     }
 
     fn do_reconnect(&self) -> Result<()> {
@@ -217,6 +258,9 @@ impl Client {
             // it just panics on network errors, in case the poll cycle returned
             // `Result::Ok`, the server receives a close frame so it's safe to
             // terminate
+            // set when the server disconnected us and `reconnect_on_disconnect`
+            // is off, so the following transport close does not reconnect
+            let mut server_disconnected = false;
             for packet in self_clone.iter() {
                 let should_reconnect = match packet {
                     Err(Error::IncompleteResponseFromEngineIo(_)) => {
@@ -224,18 +268,43 @@ impl Client {
                         //TODO: logging error
                         true
                     }
+                    // the engine.io connection closed without a socket.io
+                    // disconnect packet (server gone, ping timeout, ...)
+                    Err(Error::StoppedEngineIoSocket) => {
+                        let reconnect = match self_clone.builder.lock() {
+                            Ok(builder) => builder.reconnect,
+                            Err(_) => false,
+                        };
+                        if !reconnect
+                            || server_disconnected
+                            || self_clone.manually_disconnected.load(Ordering::Acquire)
+                        {
+                            // nothing will reopen the socket, stop polling
+                            // instead of spinning on the closed socket
+                            break;
+                        }
+                        true
+                    }
                     Ok(Packet {
                         packet_type: PacketId::Disconnect,
                         ..
-                    }) => match self_clone.builder.lock() {
-                        Ok(builder) => builder.reconnect_on_disconnect,
-                        Err(_) => false,
-                    },
+                    }) => {
+                        let reconnect_on_disconnect = match self_clone.builder.lock() {
+                            Ok(builder) => builder.reconnect_on_disconnect,
+                            Err(_) => false,
+                        };
+                        server_disconnected = !reconnect_on_disconnect;
+                        reconnect_on_disconnect
+                    }
                     _ => false,
                 };
                 if should_reconnect {
-                    let _ = self_clone.disconnect();
-                    let _ = self_clone.reconnect();
+                    let _ = self_clone.disconnect_transport();
+                    if self_clone.reconnect().is_err() {
+                        // max reconnect attempts reached, give up
+                        break;
+                    }
+                    server_disconnected = false;
                 }
             }
         });
@@ -429,6 +498,7 @@ mod test {
             builder: Arc::new(Mutex::new(builder)),
             client,
             backoff: Default::default(),
+            manually_disconnected: Arc::new(AtomicBool::new(false)),
         };
         let socket_clone = socket.clone();
 
@@ -470,6 +540,39 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn reconnect_backoff_never_gives_up() {
+        let mut backoff = reconnect_backoff(100, 1000);
+        assert_eq!(backoff.max_elapsed_time, None);
+
+        // pretend the client has been running for longer than the backoff
+        // crate's default 15 minute max_elapsed_time
+        backoff.start_time = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(16 * 60))
+            .unwrap();
+        for _ in 0..100 {
+            let delay = backoff
+                .next_backoff()
+                .expect("backoff should never give up");
+            // randomization_factor of 0.5 may exceed the max interval by 50%
+            assert!(delay <= Duration::from_millis(1500));
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_reset_starts_at_min_delay() {
+        let mut backoff = reconnect_backoff(100, 1000);
+        for _ in 0..20 {
+            backoff.next_backoff();
+        }
+        assert_eq!(backoff.current_interval, Duration::from_millis(1000));
+
+        backoff.reset();
+        assert_eq!(backoff.current_interval, Duration::from_millis(100));
+        let delay = backoff.next_backoff().unwrap();
+        assert!(delay <= Duration::from_millis(150));
     }
 
     fn load(num: &AtomicUsize) -> usize {
