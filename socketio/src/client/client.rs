@@ -21,9 +21,60 @@ pub struct Client {
     builder: Arc<Mutex<ClientBuilder>>,
     client: Arc<RwLock<RawClient>>,
     backoff: ExponentialBackoff,
-    // Set once `disconnect` is called by the user, so the poll thread stops
-    // instead of reconnecting.
+    // Set once `disconnect` is called by the user, on this `Client` or on any
+    // of its `RawClient`s (e.g. the one passed to a callback), so the poll
+    // thread stops instead of reconnecting. Shared with every transport the
+    // client (re)connects with. Internal reconnect teardown never sets it.
     manually_disconnected: Arc<AtomicBool>,
+}
+
+/// What the poll thread does after receiving a poll result.
+#[derive(Debug, PartialEq, Eq)]
+enum PollAction {
+    /// Keep polling.
+    Continue,
+    /// Close the transport and reconnect.
+    Reconnect,
+    /// Stop polling, the transport is already closed.
+    Stop,
+    /// Close the transport and stop polling.
+    CloseAndStop,
+}
+
+/// Decides how the poll thread reacts to `packet`.
+fn poll_action(
+    packet: &Result<Packet>,
+    reconnect: bool,
+    reconnect_on_disconnect: bool,
+    manually_disconnected: bool,
+) -> PollAction {
+    match packet {
+        // the user disconnected, never reconnect
+        Err(Error::IncompleteResponseFromEngineIo(_))
+        | Err(Error::StoppedEngineIoSocket)
+        | Ok(Packet {
+            packet_type: PacketId::Disconnect,
+            ..
+        }) if manually_disconnected => PollAction::Stop,
+        //TODO: 0.3.X handle errors
+        //TODO: logging error
+        Err(Error::IncompleteResponseFromEngineIo(_)) => PollAction::Reconnect,
+        // the engine.io connection closed without a socket.io disconnect
+        // packet (server gone, ping timeout, ...); if nothing will reopen the
+        // socket, stop polling instead of spinning on the closed socket
+        Err(Error::StoppedEngineIoSocket) if reconnect => PollAction::Reconnect,
+        Err(Error::StoppedEngineIoSocket) => PollAction::Stop,
+        Ok(Packet {
+            packet_type: PacketId::Disconnect,
+            ..
+        }) if reconnect_on_disconnect => PollAction::Reconnect,
+        // the server disconnected us and we must not reconnect
+        Ok(Packet {
+            packet_type: PacketId::Disconnect,
+            ..
+        }) => PollAction::CloseAndStop,
+        _ => PollAction::Continue,
+    }
 }
 
 /// Builds the reconnect backoff. `max_elapsed_time` is disabled, otherwise
@@ -41,13 +92,14 @@ impl Client {
     pub(crate) fn new(builder: ClientBuilder) -> Result<Self> {
         let builder_clone = builder.clone();
         let client = builder_clone.connect_raw()?;
+        let manually_disconnected = client.manual_disconnect_flag();
         let backoff = reconnect_backoff(builder.reconnect_delay_min, builder.reconnect_delay_max);
 
         let s = Self {
             builder: Arc::new(Mutex::new(builder)),
             client: Arc::new(RwLock::new(client)),
             backoff,
-            manually_disconnected: Arc::new(AtomicBool::new(false)),
+            manually_disconnected,
         };
         s.poll_callback();
 
@@ -176,17 +228,27 @@ impl Client {
     ///
     /// ```
     pub fn disconnect(&self) -> Result<()> {
-        self.manually_disconnected.store(true, Ordering::Release);
-        self.disconnect_transport()
-    }
-
-    fn disconnect_transport(&self) -> Result<()> {
+        // Set before taking the `client` lock: `do_reconnect` checks the flag
+        // while holding the write lock, so either it sees the flag and drops
+        // the new transport, or the read lock below is acquired after the new
+        // transport is installed and closes it.
+        self.manually_disconnected.store(true, Ordering::SeqCst);
         let client = self.client.read()?;
         client.disconnect()
     }
 
+    /// Closes the current transport without marking the client as manually
+    /// disconnected (used before reconnecting).
+    fn disconnect_transport(&self) -> Result<()> {
+        let client = self.client.read()?;
+        client.close_transport()
+    }
+
     /// Tries to reconnect, waiting with an exponential backoff between attempts.
-    /// Returns an error when `max_reconnect_attempts` is exhausted.
+    /// Returns an error when `max_reconnect_attempts` is exhausted. Returns
+    /// `Ok(())` without a new transport when the client was manually
+    /// disconnected before or during reconnecting (or `reconnect` is off);
+    /// callers check `manually_disconnected` to tell the cases apart.
     fn reconnect(&mut self) -> Result<()> {
         let mut reconnect_attempts = 0;
         let (reconnect, max_reconnect_attempts, reconnect_delay_max) = {
@@ -207,7 +269,7 @@ impl Client {
         let mut last_error = Error::StoppedEngineIoSocket;
 
         loop {
-            if self.manually_disconnected.load(Ordering::Acquire) {
+            if self.manually_disconnected.load(Ordering::SeqCst) {
                 return Ok(());
             }
 
@@ -225,6 +287,10 @@ impl Client {
                 .unwrap_or(Duration::from_millis(reconnect_delay_max));
             std::thread::sleep(delay);
 
+            if self.manually_disconnected.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+
             match self.do_reconnect() {
                 Ok(()) => {
                     self.backoff.reset();
@@ -235,10 +301,20 @@ impl Client {
         }
     }
 
+    /// Connects a new transport and installs it, unless the client was
+    /// manually disconnected meanwhile, in which case the new transport is
+    /// closed and not installed (still `Ok(())`).
     fn do_reconnect(&self) -> Result<()> {
         let builder = self.builder.lock()?;
-        let new_client = builder.clone().connect_raw()?;
+        let mut new_client = builder.clone().connect_raw()?;
+        new_client.set_manual_disconnect_flag(self.manually_disconnected.clone());
         let mut client = self.client.write()?;
+        // checked under the write lock, see `disconnect`
+        if self.manually_disconnected.load(Ordering::SeqCst) {
+            drop(client);
+            let _ = new_client.close_transport();
+            return Ok(());
+        }
         *client = new_client;
 
         Ok(())
@@ -255,56 +331,36 @@ impl Client {
         // Use thread to consume items in iterator in order to call callbacks
         std::thread::spawn(move || {
             // tries to restart a poll cycle whenever a 'normal' error occurs,
-            // it just panics on network errors, in case the poll cycle returned
-            // `Result::Ok`, the server receives a close frame so it's safe to
-            // terminate
-            // set when the server disconnected us and `reconnect_on_disconnect`
-            // is off, so the following transport close does not reconnect
-            let mut server_disconnected = false;
+            // in case the poll cycle returned `Result::Ok`, the server receives
+            // a close frame so it's safe to terminate
             for packet in self_clone.iter() {
-                let should_reconnect = match packet {
-                    Err(Error::IncompleteResponseFromEngineIo(_)) => {
-                        //TODO: 0.3.X handle errors
-                        //TODO: logging error
-                        true
-                    }
-                    // the engine.io connection closed without a socket.io
-                    // disconnect packet (server gone, ping timeout, ...)
-                    Err(Error::StoppedEngineIoSocket) => {
-                        let reconnect = match self_clone.builder.lock() {
-                            Ok(builder) => builder.reconnect,
-                            Err(_) => false,
-                        };
-                        if !reconnect
-                            || server_disconnected
-                            || self_clone.manually_disconnected.load(Ordering::Acquire)
-                        {
-                            // nothing will reopen the socket, stop polling
-                            // instead of spinning on the closed socket
-                            break;
-                        }
-                        true
-                    }
-                    Ok(Packet {
-                        packet_type: PacketId::Disconnect,
-                        ..
-                    }) => {
-                        let reconnect_on_disconnect = match self_clone.builder.lock() {
-                            Ok(builder) => builder.reconnect_on_disconnect,
-                            Err(_) => false,
-                        };
-                        server_disconnected = !reconnect_on_disconnect;
-                        reconnect_on_disconnect
-                    }
-                    _ => false,
+                let (reconnect, reconnect_on_disconnect) = match self_clone.builder.lock() {
+                    Ok(builder) => (builder.reconnect, builder.reconnect_on_disconnect),
+                    Err(_) => (false, false),
                 };
-                if should_reconnect {
-                    let _ = self_clone.disconnect_transport();
-                    if self_clone.reconnect().is_err() {
-                        // max reconnect attempts reached, give up
+                let action = poll_action(
+                    &packet,
+                    reconnect,
+                    reconnect_on_disconnect,
+                    self_clone.manually_disconnected.load(Ordering::SeqCst),
+                );
+                match action {
+                    PollAction::Continue => {}
+                    PollAction::Stop => break,
+                    PollAction::CloseAndStop => {
+                        let _ = self_clone.disconnect_transport();
                         break;
                     }
-                    server_disconnected = false;
+                    PollAction::Reconnect => {
+                        let _ = self_clone.disconnect_transport();
+                        if self_clone.reconnect().is_err()
+                            || self_clone.manually_disconnected.load(Ordering::SeqCst)
+                        {
+                            // max reconnect attempts reached or the user
+                            // disconnected meanwhile, give up
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -493,12 +549,14 @@ mod test {
         let builder = ClientBuilder::new(url);
         let builder_clone = builder.clone();
 
-        let client = Arc::new(RwLock::new(builder_clone.connect_raw()?));
+        let raw_client = builder_clone.connect_raw()?;
+        let manually_disconnected = raw_client.manual_disconnect_flag();
+        let client = Arc::new(RwLock::new(raw_client));
         let mut socket = Client {
             builder: Arc::new(Mutex::new(builder)),
             client,
             backoff: Default::default(),
-            manually_disconnected: Arc::new(AtomicBool::new(false)),
+            manually_disconnected,
         };
         let socket_clone = socket.clone();
 
@@ -522,7 +580,7 @@ mod test {
         let pre_num = lock.len();
         drop(lock);
 
-        let _ = socket.disconnect();
+        let _ = socket.disconnect_transport();
         socket.reconnect()?;
 
         // waiting for client to emit messages
@@ -573,6 +631,59 @@ mod test {
         assert_eq!(backoff.current_interval, Duration::from_millis(100));
         let delay = backoff.next_backoff().unwrap();
         assert!(delay <= Duration::from_millis(150));
+    }
+
+    fn disconnect_packet() -> Packet {
+        Packet::new(PacketId::Disconnect, "/".to_owned(), None, None, 0, None)
+    }
+
+    #[test]
+    fn poll_action_reconnects_on_socket_stop() {
+        let stopped = Err(Error::StoppedEngineIoSocket);
+        assert_eq!(
+            poll_action(&stopped, true, true, false),
+            PollAction::Reconnect
+        );
+        assert_eq!(
+            poll_action(&stopped, true, false, false),
+            PollAction::Reconnect
+        );
+        assert_eq!(poll_action(&stopped, false, true, false), PollAction::Stop);
+    }
+
+    #[test]
+    fn poll_action_stops_after_manual_disconnect() {
+        let stopped = Err(Error::StoppedEngineIoSocket);
+        assert_eq!(poll_action(&stopped, true, true, true), PollAction::Stop);
+        let disconnect = Ok(disconnect_packet());
+        assert_eq!(poll_action(&disconnect, true, true, true), PollAction::Stop);
+    }
+
+    #[test]
+    fn poll_action_server_disconnect() {
+        let disconnect = Ok(disconnect_packet());
+        assert_eq!(
+            poll_action(&disconnect, true, true, false),
+            PollAction::Reconnect
+        );
+        assert_eq!(
+            poll_action(&disconnect, true, false, false),
+            PollAction::CloseAndStop
+        );
+    }
+
+    #[test]
+    fn poll_action_continues_on_other_packets() {
+        let event = Ok(Packet::new(
+            PacketId::Event,
+            "/".to_owned(),
+            Some("[\"foo\"]".to_owned()),
+            None,
+            0,
+            None,
+        ));
+        assert_eq!(poll_action(&event, true, true, false), PollAction::Continue);
+        assert_eq!(poll_action(&event, true, true, true), PollAction::Continue);
     }
 
     fn load(num: &AtomicUsize) -> usize {

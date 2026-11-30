@@ -9,6 +9,7 @@ use crate::client::callback::{SocketAnyCallback, SocketCallback};
 use crate::error::Result;
 use std::collections::HashMap;
 use std::ops::DerefMut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
@@ -41,6 +42,11 @@ pub struct RawClient {
     nsp: String,
     // Data send in the opening packet (commonly used as for auth)
     auth: Option<Value>,
+    // Set by `disconnect`, shared by all clones of this client (including the
+    // ones handed to callbacks) and, when owned by a `Client`, by every
+    // transport it reconnects with. Tells the `Client` poll thread to stop
+    // instead of reconnecting.
+    manually_disconnected: Arc<AtomicBool>,
 }
 
 impl RawClient {
@@ -62,6 +68,7 @@ impl RawClient {
             on_any,
             outstanding_acks: Arc::new(Mutex::new(Vec::new())),
             auth,
+            manually_disconnected: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -142,6 +149,14 @@ impl RawClient {
     ///
     /// ```
     pub fn disconnect(&self) -> Result<()> {
+        self.manually_disconnected.store(true, Ordering::SeqCst);
+        self.close_transport()
+    }
+
+    /// Closes the connection like [`RawClient::disconnect`] but without marking
+    /// it as manually disconnected, used to tear down a transport before a
+    /// reconnect.
+    pub(crate) fn close_transport(&self) -> Result<()> {
         let disconnect_packet =
             Packet::new(PacketId::Disconnect, self.nsp.clone(), None, None, 0, None);
 
@@ -151,6 +166,17 @@ impl RawClient {
 
         let _ = self.callback(&Event::Close, CloseReason::IOClientDisconnect.as_str()); // trigger on_close
         Ok(())
+    }
+
+    /// The manual disconnect flag set by [`RawClient::disconnect`].
+    pub(crate) fn manual_disconnect_flag(&self) -> Arc<AtomicBool> {
+        self.manually_disconnected.clone()
+    }
+
+    /// Makes this client share `flag` as its manual disconnect flag, so a
+    /// `disconnect` on any transport of a `Client` is seen by its poll thread.
+    pub(crate) fn set_manual_disconnect_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.manually_disconnected = flag;
     }
 
     /// Sends a message to the server but `alloc`s an `ack` to check whether the
